@@ -26,3 +26,12 @@ def set_balance(user_id: str, cents: int) -> None:
 
 def delete_balance(user_id: str) -> None:
     _client.delete(_key(user_id))
+
+def get_semaphores(user_id: str) -> None:
+    return _client.get(f"semaphore:{user_id}")
+
+def set_semaphores(user_id: str, semaphore: int) -> None:
+    _client.set(f"semaphore:{user_id}", semaphore, ex=BALANCE_TTL_SECONDS)
+
+def delete_semaphores(user_id: str) -> None:
+    _client.delete(f"semaphore:{user_id}")
