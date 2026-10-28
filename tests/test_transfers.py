@@ -54,3 +54,15 @@ def test_request_without_user_is_rejected(client):
     )
 
     assert response.status_code == 401
+
+
+def test_decimal_precision_is_exact(client):
+    """Test that sending 19.99 transfers exactly 19.99, not 19.98 due to float precision issues."""
+    response = send(client, "alice", "bob", 19.99)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["amount"] == "19.99"
+    assert balance(client, "alice") == "980.01"
+    assert balance(client, "bob") == "519.99"
+

@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from app import cache, db
 from app.models import TransferRequest
@@ -39,52 +40,48 @@ def send_money(sender_id: str, request: TransferRequest, idempotency_key: str) -
     if request.to_user_id == sender_id:
         raise TransferError(422, "cannot_send_to_yourself")
 
-    # Check if the transaction alreay exists
-    if db.table(db.TRANSFERS).get_item(Key={"from_user_id": sender_id, "to_user_id": request.to_user_id}).get("Item"):
-        raise TransferError(409, "transaction_already_exists")
+    amount_cents = int(Decimal(str(request.amount)) * 100)
 
-    amount_cents = int(request.amount * 100)
+    # Atomically acquire transfer lock to prevent concurrent transfers from the same user
+    # Fixing: I had 100.00 and sent 80.00 from my phone and my laptop at the same time. Both went through.
+    if not cache.acquire_transfer_lock(sender_id):
+        raise TransferError(409, "transfer_in_progress")
 
-    accounts = db.table(db.ACCOUNTS)
-    sender = accounts.get_item(Key={"user_id": sender_id}).get("Item")
-    receiver = accounts.get_item(Key={"user_id": request.to_user_id}).get("Item")
+    try:
+        accounts = db.table(db.ACCOUNTS)
+        sender = accounts.get_item(Key={"user_id": sender_id}).get("Item")
+        receiver = accounts.get_item(Key={"user_id": request.to_user_id}).get("Item")
 
-    ## Create a semaphore to avoide transfer multiple transction for the same user
-    if cache.get_semaphores(sender_id) is None:
-        cache.set_semaphores(sender_id, 1)
-    else:
-        raise TransferError(429, "too_many_requests")
+        if sender is None or receiver is None:
+            raise TransferError(404, "account_not_found")
 
+        if sender["balance"] < amount_cents:
+            raise TransferError(409, "insufficient_funds")
 
-    if sender is None or receiver is None:
-        raise TransferError(404, "account_not_found")
+        accounts.update_item(
+            Key={"user_id": sender_id},
+            UpdateExpression="SET balance = :balance",
+            ExpressionAttributeValues={":balance": sender["balance"] - amount_cents},
+        )
+        accounts.update_item(
+            Key={"user_id": request.to_user_id},
+            UpdateExpression="SET balance = :balance",
+            ExpressionAttributeValues={":balance": receiver["balance"] + amount_cents},
+        )
 
-    if sender["balance"] < amount_cents:
-        raise TransferError(409, "insufficient_funds")
+        transfer = {
+            "transfer_id": str(uuid.uuid4()),
+            "from_user_id": sender_id,
+            "to_user_id": request.to_user_id,
+            "amount_cents": amount_cents,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        db.table(db.TRANSFERS).put_item(Item=transfer)
+        db.table(db.IDEMPOTENCY).put_item(Item={"idempotency_key": key, "transfer_id": transfer["transfer_id"]})
 
-    accounts.update_item(
-        Key={"user_id": sender_id},
-        UpdateExpression="SET balance = :balance",
-        ExpressionAttributeValues={":balance": sender["balance"] - amount_cents},
-    )
-    accounts.update_item(
-        Key={"user_id": request.to_user_id},
-        UpdateExpression="SET balance = :balance",
-        ExpressionAttributeValues={":balance": receiver["balance"] + amount_cents},
-    )
+        cache.delete_balance(sender_id)
+        cache.delete_balance(request.to_user_id)  # Fixing: A friend sent me money, but my balance did not change for several minutes
 
-    transfer = {
-        "transfer_id": str(uuid.uuid4()),
-        "from_user_id": sender_id,
-        "to_user_id": request.to_user_id,
-        "amount_cents": amount_cents,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    db.table(db.TRANSFERS).put_item(Item=transfer)
-    db.table(db.IDEMPOTENCY).put_item(Item={"idempotency_key": key, "transfer_id": transfer["transfer_id"]})
-
-    cache.delete_balance(sender_id)
-    cache.delete_balance(request.to_user_id) # Fixing A friend sent me money, but my balance did not change for several minutes
-    cache.delete_semaphores(sender_id) # I had 100.00 and sent 80.00 from my phone and my laptop at the same time. Both went through.
-
-    return transfer
+        return transfer
+    finally:
+        cache.release_transfer_lock(sender_id)  # Fixing: I had 100.00 and sent 80.00 from my phone and my laptop at the same time. Both went through.
